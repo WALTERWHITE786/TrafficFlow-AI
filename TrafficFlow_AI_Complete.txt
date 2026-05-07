@@ -1,0 +1,894 @@
+# Install required libraries
+!pip install xgboost shap scikit-learn pandas numpy matplotlib seaborn plotly -q
+!pip install tensorflow -q
+
+print("✅ All libraries installed successfully!")
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+import warnings
+warnings.filterwarnings('ignore')
+
+from sklearn.model_selection import train_test_split, cross_val_score, GridSearchCV, StratifiedKFold
+from sklearn.preprocessing import LabelEncoder, StandardScaler
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import (
+    classification_report, confusion_matrix, accuracy_score, f1_score
+)
+
+from xgboost import XGBClassifier
+import xgboost as xgb
+
+import tensorflow as tf
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import LSTM, Dense, Dropout, BatchNormalization
+from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
+from tensorflow.keras.utils import to_categorical
+
+import shap
+import joblib
+import os
+import json
+from datetime import datetime, timedelta
+import random
+
+SEED = 42
+np.random.seed(SEED)
+random.seed(SEED)
+tf.random.set_seed(SEED)
+
+plt.rcParams.update({
+    'figure.facecolor': '#0d1117',
+    'axes.facecolor': '#161b22',
+    'axes.edgecolor': '#30363d',
+    'axes.labelcolor': '#e6edf3',
+    'xtick.color': '#8b949e',
+    'ytick.color': '#8b949e',
+    'text.color': '#e6edf3',
+    'grid.color': '#21262d',
+    'grid.alpha': 0.5,
+    'font.family': 'monospace'
+})
+
+COLORS = ['#58a6ff', '#3fb950', '#f78166', '#d2a8ff', '#ffa657', '#79c0ff']
+BAR_COLORS = ['#3fb950','#ffa657','#f78166','#ff4444']
+LABELS_ORDER = ['Low','Medium','High','Severe']
+
+print(f"🚦 TrafficFlow AI — Environment Ready")
+print(f"   TensorFlow : {tf.__version__}")
+print(f"   XGBoost    : {xgb.__version__}")
+print(f"   NumPy      : {np.__version__}")
+print(f"   Pandas     : {pd.__version__}")
+
+def generate_traffic_data(n_samples=50000, seed=42):
+    np.random.seed(seed)
+    random.seed(seed)
+
+    start = datetime(2022, 1, 1)
+    timestamps = [start + timedelta(minutes=15*i) for i in range(n_samples)]
+    df = pd.DataFrame({'timestamp': timestamps})
+
+    df['hour']         = df['timestamp'].dt.hour
+    df['day_of_week']  = df['timestamp'].dt.dayofweek
+    df['day_of_month'] = df['timestamp'].dt.day
+    df['month']        = df['timestamp'].dt.month
+    df['week_of_year'] = df['timestamp'].dt.isocalendar().week.astype(int)
+    df['is_weekend']   = (df['day_of_week'] >= 5).astype(int)
+    df['quarter']      = df['timestamp'].dt.quarter
+
+    road_types    = ['highway', 'arterial', 'local', 'expressway']
+    intersections = ['signalized', 'roundabout', 'unsignalized', 'interchange']
+    districts     = ['downtown', 'suburb', 'industrial', 'residential', 'commercial']
+
+    df['road_type']    = np.random.choice(road_types, n_samples, p=[0.25,0.35,0.25,0.15])
+    df['intersection'] = np.random.choice(intersections, n_samples, p=[0.4,0.2,0.25,0.15])
+    df['district']     = np.random.choice(districts, n_samples, p=[0.2,0.25,0.15,0.25,0.15])
+    df['num_lanes']    = np.random.choice([1,2,3,4,6], n_samples, p=[0.1,0.3,0.3,0.2,0.1])
+    df['speed_limit']  = np.random.choice([30,40,50,60,80,100,120], n_samples,
+                                          p=[0.1,0.15,0.2,0.25,0.15,0.1,0.05])
+
+    hour_traffic = np.array([0.15,0.10,0.08,0.07,0.08,0.15,
+                              0.35,0.80,0.95,0.65,0.50,0.55,
+                              0.60,0.55,0.50,0.55,0.70,0.95,
+                              0.90,0.70,0.55,0.45,0.35,0.25])
+    weekend_factor = np.where(df['is_weekend'] == 1, 0.65, 1.0)
+    base_volume    = hour_traffic[df['hour'].values] * weekend_factor
+
+    road_mult = {'highway':1.4,'arterial':1.1,'local':0.7,'expressway':1.3}
+    dist_mult = {'downtown':1.5,'suburb':0.9,'industrial':1.1,'residential':0.8,'commercial':1.2}
+    r_mult = df['road_type'].map(road_mult)
+    d_mult = df['district'].map(dist_mult)
+
+    raw_vehicles = (base_volume * r_mult * d_mult * df['num_lanes'] * 400
+                    + np.random.normal(0, 50, n_samples))
+    df['vehicle_count']    = np.clip(raw_vehicles, 0, 3000).astype(int)
+    df['truck_percentage'] = np.clip(np.random.beta(2, 8, n_samples) * 0.35, 0, 0.40)
+
+    norm_vol   = df['vehicle_count'] / df['vehicle_count'].max()
+    base_speed = df['speed_limit'] * (1 - 0.65 * norm_vol)
+    df['avg_speed']      = np.clip(base_speed + np.random.normal(0,5,n_samples), 5, df['speed_limit'])
+    df['speed_variance'] = np.abs(np.random.normal(0, 8, n_samples) * (1 + norm_vol))
+
+    weather_conditions = ['clear','cloudy','rain','heavy_rain','fog','snow']
+    month_weather_p = {
+        1:[0.20,0.20,0.15,0.05,0.10,0.30], 2:[0.25,0.20,0.15,0.05,0.10,0.25],
+        3:[0.30,0.25,0.20,0.10,0.05,0.10], 4:[0.35,0.30,0.20,0.10,0.05,0.00],
+        5:[0.45,0.30,0.15,0.08,0.02,0.00], 6:[0.55,0.25,0.12,0.06,0.02,0.00],
+        7:[0.60,0.20,0.12,0.06,0.02,0.00], 8:[0.60,0.20,0.12,0.06,0.02,0.00],
+        9:[0.50,0.25,0.15,0.07,0.03,0.00], 10:[0.40,0.30,0.20,0.07,0.03,0.00],
+        11:[0.30,0.25,0.20,0.08,0.07,0.10], 12:[0.20,0.20,0.15,0.05,0.10,0.30]
+    }
+    weather_list = []
+    for m in df['month']:
+        p = month_weather_p[m]
+        p = [x/sum(p) for x in p]
+        weather_list.append(np.random.choice(weather_conditions, p=p))
+    df['weather'] = weather_list
+
+    weather_speed_impact = {'clear':1.0,'cloudy':0.97,'rain':0.88,'heavy_rain':0.75,'fog':0.80,'snow':0.65}
+    df['avg_speed'] *= df['weather'].map(weather_speed_impact)
+    df['avg_speed']  = np.clip(df['avg_speed'], 3, df['speed_limit'])
+    df['temperature'] = np.random.normal(15, 12, n_samples)
+    df['visibility']  = np.where(df['weather']=='fog', np.random.uniform(50,300,n_samples),
+                        np.where(df['weather'].isin(['rain','heavy_rain']),
+                                 np.random.uniform(200,1000,n_samples),
+                                 np.random.uniform(1000,5000,n_samples)))
+
+    df['accident_nearby']   = np.random.binomial(1, 0.03, n_samples)
+    df['roadwork_active']   = np.random.binomial(1, 0.07, n_samples)
+    df['special_event']     = np.random.binomial(1, 0.04, n_samples)
+    df['traffic_signal_ok'] = np.random.binomial(1, 0.95, n_samples)
+
+    incident_bump = (df['accident_nearby']*0.3 + df['roadwork_active']*0.2
+                     + df['special_event']*0.25)
+    df['vehicle_count'] = np.clip(df['vehicle_count']*(1+incident_bump), 0, 3500).astype(int)
+    df['avg_speed']     = np.clip(df['avg_speed']*(1-0.4*incident_bump), 3, df['speed_limit'])
+
+    df['occupancy_rate'] = np.clip(df['vehicle_count'] / (df['num_lanes']*500), 0, 1)
+    df['flow_rate']      = df['vehicle_count'] * df['avg_speed'] / 1000
+    df['density']        = np.where(df['avg_speed']>0, df['vehicle_count']/(df['avg_speed']*df['num_lanes']), 0)
+    df['is_peak_hour']   = df['hour'].apply(lambda h: 1 if (7<=h<=9 or 17<=h<=19) else 0)
+    df['is_rush_morning']= df['hour'].apply(lambda h: 1 if 7<=h<=9 else 0)
+    df['is_rush_evening']= df['hour'].apply(lambda h: 1 if 17<=h<=19 else 0)
+
+    speed_ratio = df['avg_speed'] / df['speed_limit']
+    conditions  = [
+        (speed_ratio >= 0.75) & (df['occupancy_rate'] < 0.4),
+        (speed_ratio >= 0.50) & (df['occupancy_rate'] < 0.7),
+        (speed_ratio >= 0.25) & (df['occupancy_rate'] < 0.9),
+    ]
+    df['congestion_level'] = np.select(conditions, ['Low','Medium','High'], default='Severe')
+    return df
+
+
+print("⏳ Generating 50,000 synthetic traffic records...")
+df = generate_traffic_data(n_samples=50000)
+print(f"✅ Dataset: {df.shape[0]:,} rows × {df.shape[1]} columns")
+print("\nTarget distribution:")
+for k,v in df['congestion_level'].value_counts().items():
+    print(f"  {k:<10}: {v:>6,} ({v/len(df)*100:.1f}%)")
+df.head(3)
+
+# ── 3.1 Target Distribution ──────────────────────────────────
+fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+fig.patch.set_facecolor('#0d1117')
+
+counts_ord = [df['congestion_level'].value_counts().get(l, 0) for l in LABELS_ORDER]
+axes[0].bar(LABELS_ORDER, counts_ord, color=BAR_COLORS, edgecolor='none', width=0.6)
+axes[0].set_title('Congestion Level Distribution', fontsize=14, color='#e6edf3')
+axes[0].set_ylabel('Count')
+for i,(lbl,cnt) in enumerate(zip(LABELS_ORDER, counts_ord)):
+    axes[0].text(i, cnt+200, f'{cnt:,}', ha='center', color='#e6edf3', fontsize=10)
+
+axes[1].pie(counts_ord, labels=LABELS_ORDER, colors=BAR_COLORS,
+            autopct='%1.1f%%', startangle=90,
+            wedgeprops={'linewidth':2,'edgecolor':'#0d1117'},
+            textprops={'color':'#e6edf3','fontsize':11})
+axes[1].set_title('Class Proportions', fontsize=14, color='#e6edf3')
+plt.tight_layout()
+plt.savefig('target_distribution.png', dpi=150, bbox_inches='tight', facecolor='#0d1117')
+plt.show()
+
+# ── 3.2 Hourly Traffic Patterns ──────────────────────────────
+pivot = df.groupby(['hour','congestion_level']).size().unstack(fill_value=0)
+pivot_pct = pivot.div(pivot.sum(axis=1), axis=0)
+
+fig, axes = plt.subplots(1, 2, figsize=(16, 5))
+fig.patch.set_facecolor('#0d1117')
+
+hourly_avg = df.groupby('hour')['vehicle_count'].mean()
+axes[0].fill_between(hourly_avg.index, hourly_avg.values, alpha=0.3, color='#58a6ff')
+axes[0].plot(hourly_avg.index, hourly_avg.values, color='#58a6ff', lw=2.5, marker='o', ms=4)
+axes[0].axvspan(7,9,alpha=0.15,color='#ffa657',label='Morning Peak')
+axes[0].axvspan(17,19,alpha=0.15,color='#f78166',label='Evening Peak')
+axes[0].set_title('Avg Vehicle Count by Hour', color='#e6edf3', fontsize=12)
+axes[0].set_xlabel('Hour'); axes[0].set_ylabel('Avg Vehicles')
+axes[0].legend(); axes[0].set_xticks(range(0,24,2))
+
+bottom = np.zeros(24)
+for lvl, col in zip(LABELS_ORDER, BAR_COLORS):
+    if lvl in pivot_pct:
+        axes[1].bar(pivot_pct.index, pivot_pct[lvl], bottom=bottom, color=col, label=lvl, width=0.85)
+        bottom += pivot_pct[lvl].values
+axes[1].set_title('Congestion % by Hour of Day', color='#e6edf3', fontsize=12)
+axes[1].set_xlabel('Hour'); axes[1].set_ylabel('Proportion')
+axes[1].set_xticks(range(0,24,2)); axes[1].legend(loc='upper left', fontsize=9)
+plt.tight_layout()
+plt.savefig('hourly_patterns.png', dpi=150, bbox_inches='tight', facecolor='#0d1117')
+plt.show()
+
+# ── 3.3 Heatmaps ─────────────────────────────────────────────
+fig, axes = plt.subplots(1, 2, figsize=(18, 5))
+fig.patch.set_facecolor('#0d1117')
+
+heat1 = df.groupby(['day_of_week','hour'])['vehicle_count'].mean().unstack()
+day_labels = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun']
+sns.heatmap(heat1, ax=axes[0], cmap='YlOrRd', yticklabels=day_labels)
+axes[0].set_title('Vehicle Count: Day vs Hour', color='#e6edf3', fontsize=13)
+
+heat2 = df.groupby(['month','hour'])['avg_speed'].mean().unstack()
+month_labels = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']
+sns.heatmap(heat2, ax=axes[1], cmap='RdYlGn', yticklabels=month_labels)
+axes[1].set_title('Avg Speed: Month vs Hour', color='#e6edf3', fontsize=13)
+plt.tight_layout()
+plt.savefig('heatmaps.png', dpi=150, bbox_inches='tight', facecolor='#0d1117')
+plt.show()
+
+# ── 3.4 Feature Distributions ────────────────────────────────
+num_feats = ['vehicle_count','avg_speed','occupancy_rate','flow_rate','density','visibility']
+fig, axes = plt.subplots(2, 3, figsize=(18, 9))
+fig.patch.set_facecolor('#0d1117')
+fig.suptitle('Key Feature Distributions by Congestion Level', fontsize=14, color='#e6edf3')
+for ax, feat in zip(axes.flat, num_feats):
+    for lvl, col in zip(LABELS_ORDER, BAR_COLORS):
+        vals = df[df['congestion_level']==lvl][feat].dropna()
+        ax.hist(vals, bins=40, alpha=0.55, color=col, label=lvl, density=True)
+    ax.set_title(feat.replace('_',' ').title(), color='#e6edf3', fontsize=11)
+    ax.legend(fontsize=8)
+plt.tight_layout()
+plt.savefig('feature_distributions.png', dpi=150, bbox_inches='tight', facecolor='#0d1117')
+plt.show()
+
+# ── 3.5 Correlation Matrix ────────────────────────────────────
+num_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+corr = df[num_cols].corr()
+fig, ax = plt.subplots(figsize=(16, 12))
+fig.patch.set_facecolor('#0d1117')
+mask = np.triu(np.ones_like(corr, dtype=bool))
+sns.heatmap(corr, mask=mask, annot=True, fmt='.2f', cmap='coolwarm',
+            center=0, linewidths=0.3, ax=ax, annot_kws={'size':7})
+ax.set_title('Feature Correlation Matrix', fontsize=14, color='#e6edf3', pad=15)
+plt.tight_layout()
+plt.savefig('correlation_matrix.png', dpi=150, bbox_inches='tight', facecolor='#0d1117')
+plt.show()
+
+# ── 3.6 Weather Impact Analysis ──────────────────────────────
+fig, axes = plt.subplots(1, 3, figsize=(18, 5))
+fig.patch.set_facecolor('#0d1117')
+fig.suptitle('Weather Impact on Traffic', fontsize=14, color='#e6edf3')
+
+weather_order = ['clear','cloudy','fog','rain','heavy_rain','snow']
+w_colors = ['#58a6ff','#8b949e','#d2a8ff','#79c0ff','#1f6feb','#c9d1d9']
+
+weather_speed = [df[df['weather']==w]['avg_speed'].dropna() for w in weather_order]
+bp = axes[0].boxplot(weather_speed, labels=weather_order, patch_artist=True,
+                     medianprops={'color':'#f0f6fc','lw':2})
+for patch, col in zip(bp['boxes'], w_colors):
+    patch.set_facecolor(col); patch.set_alpha(0.7)
+axes[0].set_title('Speed by Weather Condition', color='#e6edf3')
+axes[0].set_xticklabels(weather_order, rotation=25, fontsize=8)
+axes[0].set_ylabel('Avg Speed (km/h)')
+
+weather_cong = df.groupby(['weather','congestion_level']).size().unstack(fill_value=0)
+weather_cong_pct = weather_cong.div(weather_cong.sum(axis=1), axis=0)
+bottom2 = np.zeros(len(weather_cong_pct))
+for lvl, col in zip(LABELS_ORDER, BAR_COLORS):
+    if lvl in weather_cong_pct:
+        axes[1].bar(weather_cong_pct.index, weather_cong_pct[lvl], bottom=bottom2, color=col, label=lvl)
+        bottom2 += weather_cong_pct[lvl].values
+axes[1].set_title('Congestion % by Weather', color='#e6edf3')
+axes[1].set_xticklabels(weather_cong_pct.index, rotation=25, fontsize=8)
+axes[1].legend(fontsize=8)
+
+sample_df = df.sample(3000, random_state=42)
+for lvl, col in zip(LABELS_ORDER, BAR_COLORS):
+    sub = sample_df[sample_df['congestion_level']==lvl]
+    axes[2].scatter(sub['temperature'], sub['avg_speed'], c=col, s=6, alpha=0.5, label=lvl)
+axes[2].set_title('Temperature vs Avg Speed', color='#e6edf3')
+axes[2].set_xlabel('Temperature (°C)'); axes[2].set_ylabel('Avg Speed (km/h)')
+axes[2].legend(fontsize=8)
+plt.tight_layout()
+plt.savefig('weather_analysis.png', dpi=150, bbox_inches='tight', facecolor='#0d1117')
+plt.show()
+
+# ── 3.7 Road Type & District ──────────────────────────────────
+fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+fig.patch.set_facecolor('#0d1117')
+
+for ax, col_name, title in [
+    (axes[0], 'road_type', 'Congestion by Road Type'),
+    (axes[1], 'district',  'Congestion by District')
+]:
+    grp = df.groupby([col_name,'congestion_level']).size().unstack(fill_value=0)
+    grp_pct = grp.div(grp.sum(axis=1), axis=0)
+    bottom_ = np.zeros(len(grp_pct))
+    for lvl, color in zip(LABELS_ORDER, BAR_COLORS):
+        if lvl in grp_pct:
+            ax.bar(grp_pct.index, grp_pct[lvl], bottom=bottom_, color=color, label=lvl)
+            bottom_ += grp_pct[lvl].values
+    ax.set_title(title, color='#e6edf3', fontsize=12)
+    ax.set_ylabel('Proportion'); ax.legend(fontsize=9)
+
+plt.tight_layout()
+plt.savefig('road_district_analysis.png', dpi=150, bbox_inches='tight', facecolor='#0d1117')
+plt.show()
+
+def cyclical_encode(df, col, period):
+    df[f'{col}_sin'] = np.sin(2 * np.pi * df[col] / period)
+    df[f'{col}_cos'] = np.cos(2 * np.pi * df[col] / period)
+    return df
+
+df = cyclical_encode(df, 'hour', 24)
+df = cyclical_encode(df, 'day_of_week', 7)
+df = cyclical_encode(df, 'month', 12)
+df = cyclical_encode(df, 'week_of_year', 52)
+
+df['speed_ratio']      = df['avg_speed'] / df['speed_limit']
+df['speed_drop']       = df['speed_limit'] - df['avg_speed']
+df['volume_per_lane']  = df['vehicle_count'] / df['num_lanes']
+df['flow_efficiency']  = df['flow_rate'] / (df['num_lanes'] * df['speed_limit'] * 0.5).replace(0, np.nan)
+df['flow_efficiency']  = df['flow_efficiency'].fillna(0)
+
+df_sorted = df.sort_values('timestamp').copy()
+df_sorted['vehicle_count_lag1'] = df_sorted['vehicle_count'].shift(1).bfill()
+df_sorted['vehicle_count_lag4'] = df_sorted['vehicle_count'].shift(4).bfill()
+df_sorted['speed_lag1']         = df_sorted['avg_speed'].shift(1).bfill()
+df_sorted['speed_rolling3']     = df_sorted['avg_speed'].rolling(3, min_periods=1).mean()
+df_sorted['speed_rolling6']     = df_sorted['avg_speed'].rolling(6, min_periods=1).mean()
+df_sorted['volume_rolling3']    = df_sorted['vehicle_count'].rolling(3, min_periods=1).mean()
+df_sorted['speed_std3']         = df_sorted['avg_speed'].rolling(3, min_periods=1).std().fillna(0)
+df = df_sorted.reset_index(drop=True)
+
+df['rain_rush_flag']       = ((df['weather'].isin(['rain','heavy_rain'])) & (df['is_peak_hour']==1)).astype(int)
+df['incident_peak']        = df['accident_nearby'] * df['is_peak_hour']
+df['weather_speed_factor'] = df['avg_speed'] * df['visibility'] / 10000
+
+congestion_map = {'Low':0, 'Medium':1, 'High':2, 'Severe':3}
+df['target'] = df['congestion_level'].map(congestion_map)
+
+print(f"✅ Feature engineering complete: {df.shape[1]} total columns")
+
+CATEGORICAL_FEATURES = ['road_type','intersection','district','weather']
+
+NUMERIC_FEATURES = [
+    'vehicle_count','avg_speed','speed_limit','num_lanes','truck_percentage',
+    'occupancy_rate','flow_rate','density','speed_variance','temperature','visibility',
+    'accident_nearby','roadwork_active','special_event','traffic_signal_ok',
+    'is_weekend','is_peak_hour','is_rush_morning','is_rush_evening',
+    'hour','day_of_week','month','quarter',
+    'hour_sin','hour_cos','day_of_week_sin','day_of_week_cos',
+    'month_sin','month_cos','week_of_year_sin','week_of_year_cos',
+    'speed_ratio','speed_drop','flow_efficiency','volume_per_lane',
+    'vehicle_count_lag1','vehicle_count_lag4','speed_lag1',
+    'speed_rolling3','speed_rolling6','volume_rolling3','speed_std3',
+    'rain_rush_flag','incident_peak','weather_speed_factor'
+]
+
+df_encoded = pd.get_dummies(df, columns=CATEGORICAL_FEATURES, drop_first=False)
+dummy_cols  = [c for c in df_encoded.columns
+               if any(c.startswith(f'{cat}_') for cat in CATEGORICAL_FEATURES)]
+ALL_FEATURES = [f for f in NUMERIC_FEATURES + dummy_cols if f in df_encoded.columns]
+
+X = df_encoded[ALL_FEATURES].astype(float)
+y = df_encoded['target'].astype(int)
+
+X_trainval, X_test, y_trainval, y_test = train_test_split(
+    X, y, test_size=0.15, random_state=SEED, stratify=y)
+X_train, X_val, y_train, y_val = train_test_split(
+    X_trainval, y_trainval, test_size=0.15, random_state=SEED, stratify=y_trainval)
+
+scaler     = StandardScaler()
+X_train_sc = scaler.fit_transform(X_train)
+X_val_sc   = scaler.transform(X_val)
+X_test_sc  = scaler.transform(X_test)
+
+print("═" * 40)
+print("  DATA SPLIT SUMMARY")
+print("═" * 40)
+print(f"  Features   : {len(ALL_FEATURES)}")
+print(f"  Train      : {X_train.shape[0]:,} ({X_train.shape[0]/len(X)*100:.1f}%)")
+print(f"  Validation : {X_val.shape[0]:,} ({X_val.shape[0]/len(X)*100:.1f}%)")
+print(f"  Test       : {X_test.shape[0]:,} ({X_test.shape[0]/len(X)*100:.1f}%)")
+
+results_log = {}
+
+def evaluate_model(name, model, X_tr, y_tr, X_v, y_v, X_te, y_te):
+    train_acc  = accuracy_score(y_tr, model.predict(X_tr))
+    val_acc    = accuracy_score(y_v,  model.predict(X_v))
+    test_preds = model.predict(X_te)
+    test_acc   = accuracy_score(y_te, test_preds)
+    test_f1    = f1_score(y_te, test_preds, average='weighted')
+    print(f"\n{'─'*50}\n MODEL: {name}\n{'─'*50}")
+    print(f"  Train Accuracy      : {train_acc:.4f}")
+    print(f"  Validation Accuracy : {val_acc:.4f}")
+    print(f"  Test Accuracy       : {test_acc:.4f}")
+    print(f"  Test F1 (weighted)  : {test_f1:.4f}")
+    print(classification_report(y_te, test_preds, target_names=['Low','Medium','High','Severe']))
+    results_log[name] = {'train_acc': train_acc, 'val_acc': val_acc,
+                         'test_acc': test_acc, 'test_f1': test_f1}
+    return test_preds
+
+print("✅ Evaluation helper ready")
+
+# ── 6.1 Logistic Regression (Baseline) ───────────────────────
+print("⏳ Training Logistic Regression...")
+lr_model = LogisticRegression(max_iter=1000, C=1.0, solver='lbfgs',
+                               multi_class='multinomial', random_state=SEED, n_jobs=-1)
+lr_model.fit(X_train_sc, y_train)
+lr_preds = evaluate_model('Logistic Regression', lr_model,
+                          X_train_sc, y_train, X_val_sc, y_val, X_test_sc, y_test)
+
+# ── 6.2 Random Forest ─────────────────────────────────────────
+print("⏳ Training Random Forest (200 trees)...")
+rf_model = RandomForestClassifier(
+    n_estimators=200, max_depth=18, min_samples_split=5,
+    min_samples_leaf=2, max_features='sqrt',
+    n_jobs=-1, random_state=SEED, class_weight='balanced'
+)
+rf_model.fit(X_train, y_train)
+rf_preds = evaluate_model('Random Forest', rf_model,
+                          X_train, y_train, X_val, y_val, X_test, y_test)
+
+# ── 6.3 XGBoost ───────────────────────────────────────────────
+print("⏳ Training XGBoost...")
+xgb_model = XGBClassifier(
+    n_estimators=300, max_depth=8, learning_rate=0.08,
+    subsample=0.85, colsample_bytree=0.80, min_child_weight=3,
+    gamma=0.1, eval_metric='mlogloss', tree_method='hist',
+    random_state=SEED, n_jobs=-1
+)
+xgb_model.fit(X_train, y_train, eval_set=[(X_val, y_val)], verbose=50)
+xgb_preds = evaluate_model('XGBoost', xgb_model,
+                           X_train, y_train, X_val, y_val, X_test, y_test)
+
+# ── 6.4 LSTM ──────────────────────────────────────────────────
+X_train_lstm = X_train_sc.reshape(X_train_sc.shape[0], 1, X_train_sc.shape[1])
+X_val_lstm   = X_val_sc.reshape(X_val_sc.shape[0], 1, X_val_sc.shape[1])
+X_test_lstm  = X_test_sc.reshape(X_test_sc.shape[0], 1, X_test_sc.shape[1])
+
+y_train_cat = to_categorical(y_train, 4)
+y_val_cat   = to_categorical(y_val, 4)
+
+lstm_model = Sequential([
+    LSTM(128, input_shape=(1, X_train_sc.shape[1]), return_sequences=True),
+    BatchNormalization(), Dropout(0.3),
+    LSTM(64, return_sequences=False),
+    BatchNormalization(), Dropout(0.3),
+    Dense(64, activation='relu'), Dropout(0.2),
+    Dense(32, activation='relu'),
+    Dense(4, activation='softmax')
+])
+lstm_model.compile(optimizer='adam', loss='categorical_crossentropy', metrics=['accuracy'])
+lstm_model.summary()
+
+callbacks = [
+    EarlyStopping(patience=8, restore_best_weights=True),
+    ReduceLROnPlateau(patience=4, factor=0.5, min_lr=1e-6)
+]
+print("\n⏳ Training LSTM...")
+history = lstm_model.fit(
+    X_train_lstm, y_train_cat,
+    validation_data=(X_val_lstm, y_val_cat),
+    epochs=40, batch_size=512,
+    callbacks=callbacks, verbose=1
+)
+
+# LSTM Evaluation
+lstm_preds = np.argmax(lstm_model.predict(X_test_lstm), axis=1)
+lstm_acc   = accuracy_score(y_test, lstm_preds)
+lstm_f1    = f1_score(y_test, lstm_preds, average='weighted')
+train_preds_lstm = np.argmax(lstm_model.predict(X_train_lstm), axis=1)
+val_preds_lstm   = np.argmax(lstm_model.predict(X_val_lstm), axis=1)
+
+print(f"\n{'─'*50}\n MODEL: LSTM\n{'─'*50}")
+print(f"  Train Accuracy      : {accuracy_score(y_train, train_preds_lstm):.4f}")
+print(f"  Validation Accuracy : {accuracy_score(y_val, val_preds_lstm):.4f}")
+print(f"  Test Accuracy       : {lstm_acc:.4f}")
+print(f"  Test F1 (weighted)  : {lstm_f1:.4f}")
+print(classification_report(y_test, lstm_preds, target_names=['Low','Medium','High','Severe']))
+results_log['LSTM'] = {
+    'train_acc': accuracy_score(y_train, train_preds_lstm),
+    'val_acc': accuracy_score(y_val, val_preds_lstm),
+    'test_acc': lstm_acc, 'test_f1': lstm_f1
+}
+
+fig, axes = plt.subplots(1, 2, figsize=(14, 4))
+fig.patch.set_facecolor('#0d1117')
+for i, (metric, title) in enumerate([('accuracy','Accuracy'),('loss','Loss')]):
+    axes[i].plot(history.history[metric], color='#58a6ff', lw=2, label='Train')
+    axes[i].plot(history.history[f'val_{metric}'], color='#f78166', lw=2, label='Validation')
+    axes[i].set_title(f'LSTM {title}', color='#e6edf3', fontsize=12)
+    axes[i].legend()
+plt.tight_layout()
+plt.savefig('lstm_curves.png', dpi=150, bbox_inches='tight', facecolor='#0d1117')
+plt.show()
+
+results_df = pd.DataFrame(results_log).T.reset_index()
+results_df.columns = ['Model','Train Acc','Val Acc','Test Acc','Test F1']
+results_df = results_df.sort_values('Test F1', ascending=False)
+results_df[['Train Acc','Val Acc','Test Acc','Test F1']] = \
+    results_df[['Train Acc','Val Acc','Test Acc','Test F1']].round(4)
+print("📊 MODEL COMPARISON TABLE")
+print(results_df.to_string(index=False))
+
+# ── 7.1 Performance Comparison Bar Charts ────────────────────
+fig, axes = plt.subplots(1, 2, figsize=(16, 5))
+fig.patch.set_facecolor('#0d1117')
+models_list = results_df['Model'].tolist()
+x = np.arange(len(models_list))
+
+axes[0].bar(x-0.22, results_df['Train Acc'], 0.22, color='#58a6ff', label='Train')
+axes[0].bar(x,      results_df['Val Acc'],   0.22, color='#3fb950', label='Validation')
+axes[0].bar(x+0.22, results_df['Test Acc'],  0.22, color='#ffa657', label='Test')
+axes[0].set_xticks(x); axes[0].set_xticklabels(models_list, rotation=15)
+axes[0].set_title('Accuracy Comparison', color='#e6edf3')
+axes[0].set_ylabel('Accuracy'); axes[0].legend(); axes[0].set_ylim(0.5, 1.05)
+
+axes[1].bar(models_list, results_df['Test F1'], color=COLORS[:len(models_list)], width=0.5)
+axes[1].set_title('Test F1 Score (Weighted)', color='#e6edf3')
+axes[1].set_ylabel('F1 Score'); axes[1].set_xticklabels(models_list, rotation=15)
+axes[1].set_ylim(0.5, 1.05)
+for i, f1 in enumerate(results_df['Test F1']):
+    axes[1].text(i, f1+0.005, f'{f1:.4f}', ha='center', color='#e6edf3', fontsize=10)
+
+plt.tight_layout()
+plt.savefig('model_comparison.png', dpi=150, bbox_inches='tight', facecolor='#0d1117')
+plt.show()
+
+# ── 7.2 Confusion Matrices ────────────────────────────────────
+model_preds = {
+    'Logistic Regression': lr_preds,
+    'Random Forest':       rf_preds,
+    'XGBoost':             xgb_preds,
+    'LSTM':                lstm_preds
+}
+
+fig, axes = plt.subplots(2, 2, figsize=(14, 11))
+fig.patch.set_facecolor('#0d1117')
+fig.suptitle('Confusion Matrices — Test Set', fontsize=14, color='#e6edf3', y=1.01)
+class_names = ['Low','Medium','High','Severe']
+
+for ax, (name, preds) in zip(axes.flat, model_preds.items()):
+    cm = confusion_matrix(y_test, preds)
+    cm_pct = cm.astype('float') / cm.sum(axis=1)[:,np.newaxis] * 100
+    sns.heatmap(cm_pct, annot=True, fmt='.1f', cmap='Blues', ax=ax,
+                xticklabels=class_names, yticklabels=class_names)
+    ax.set_title(name, color='#e6edf3', fontsize=12)
+    ax.set_xlabel('Predicted'); ax.set_ylabel('Actual')
+
+plt.tight_layout()
+plt.savefig('confusion_matrices.png', dpi=150, bbox_inches='tight', facecolor='#0d1117')
+plt.show()
+
+# ── 7.3 Feature Importance ────────────────────────────────────
+fig, axes = plt.subplots(1, 2, figsize=(18, 7))
+fig.patch.set_facecolor('#0d1117')
+fig.suptitle('Top-20 Feature Importances', fontsize=14, color='#e6edf3')
+
+for ax, (model, name, color) in zip(axes, [
+    (rf_model,  'Random Forest', '#58a6ff'),
+    (xgb_model, 'XGBoost',       '#3fb950')
+]):
+    imp  = pd.Series(model.feature_importances_, index=ALL_FEATURES)
+    top20 = imp.sort_values(ascending=True).tail(20)
+    bars = ax.barh(top20.index, top20.values, color=color, alpha=0.85)
+    ax.set_title(f'{name} — Feature Importance', color='#e6edf3', fontsize=12)
+    ax.set_xlabel('Importance Score')
+    for bar, val in zip(bars, top20.values):
+        ax.text(bar.get_width()+0.0002, bar.get_y()+bar.get_height()/2,
+                f'{val:.4f}', va='center', fontsize=7, color='#8b949e')
+
+plt.tight_layout()
+plt.savefig('feature_importance.png', dpi=150, bbox_inches='tight', facecolor='#0d1117')
+plt.show()
+
+print("⏳ Computing SHAP values for XGBoost (2000 samples)...")
+explainer  = shap.TreeExplainer(xgb_model)
+X_shap     = X_test.sample(2000, random_state=SEED)
+shap_values = explainer.shap_values(X_shap)
+print(f"✅ SHAP values computed — array shape: {np.array(shap_values).shape}")
+
+# ── 8.1 Mean |SHAP| Bar Plot ─────────────────────────────────
+shap_abs_mean = np.abs(np.array(shap_values)).mean(axis=0).mean(axis=0)
+shap_series   = pd.Series(shap_abs_mean, index=ALL_FEATURES)
+top20_shap    = shap_series.sort_values(ascending=True).tail(20)
+
+fig, ax = plt.subplots(figsize=(12, 7))
+fig.patch.set_facecolor('#0d1117')
+colors_shap = plt.cm.RdYlGn(np.linspace(0.3, 0.9, 20))
+bars = ax.barh(top20_shap.index, top20_shap.values, color=colors_shap)
+ax.set_title('XGBoost — Mean |SHAP| Feature Impact (All Classes)', color='#e6edf3', fontsize=13)
+ax.set_xlabel('Mean |SHAP Value|')
+for bar, val in zip(bars, top20_shap.values):
+    ax.text(bar.get_width()+0.0001, bar.get_y()+bar.get_height()/2,
+            f'{val:.4f}', va='center', fontsize=7.5, color='#8b949e')
+plt.tight_layout()
+plt.savefig('shap_bar.png', dpi=150, bbox_inches='tight', facecolor='#0d1117')
+plt.show()
+
+# ── 8.2 SHAP Beeswarm per Class ───────────────────────────────
+class_labels_shap = ['Low','Medium','High','Severe']
+top10_feats = shap_series.sort_values(ascending=False).head(10).index.tolist()
+feat_indices = [list(ALL_FEATURES).index(f) for f in top10_feats]
+
+fig, axes = plt.subplots(2, 2, figsize=(18, 12))
+fig.patch.set_facecolor('#0d1117')
+fig.suptitle('SHAP Beeswarm Plots by Congestion Class', fontsize=14, color='#e6edf3')
+
+for ax, (cls_idx, cls_name) in zip(axes.flat, enumerate(class_labels_shap)):
+    shap_cls = shap_values[cls_idx]
+    for j, (feat, fidx) in enumerate(zip(top10_feats, feat_indices)):
+        feat_vals = X_shap.iloc[:, fidx].values
+        feat_shap = shap_cls[:, fidx]
+        norm_c    = (feat_vals - feat_vals.min()) / (feat_vals.max() - feat_vals.min() + 1e-9)
+        cmap      = plt.cm.RdYlGn if feat in ['avg_speed','speed_ratio','visibility'] else plt.cm.YlOrRd
+        jitter    = np.random.normal(0, 0.08, len(feat_shap))
+        ax.scatter(feat_shap, np.ones_like(feat_shap)*j + jitter,
+                   c=cmap(norm_c), s=4, alpha=0.4)
+    ax.set_yticks(range(len(top10_feats)))
+    ax.set_yticklabels(top10_feats, fontsize=8)
+    ax.axvline(0, color='#8b949e', lw=1, linestyle='--')
+    ax.set_title(f'Class: {cls_name}', color='#e6edf3', fontsize=11)
+    ax.set_xlabel('SHAP Value')
+
+plt.tight_layout()
+plt.savefig('shap_beeswarm.png', dpi=150, bbox_inches='tight', facecolor='#0d1117')
+plt.show()
+
+print("⏳ Running GridSearchCV (20% train subset for speed)...")
+X_sub, _, y_sub, _ = train_test_split(X_train, y_train,
+                                       train_size=0.20, random_state=SEED, stratify=y_train)
+param_grid = {
+    'max_depth':         [5, 7, 9],
+    'learning_rate':     [0.05, 0.1, 0.15],
+    'n_estimators':      [150, 250],
+    'subsample':         [0.8, 0.9],
+    'colsample_bytree':  [0.7, 0.85]
+}
+base_xgb = XGBClassifier(eval_metric='mlogloss', tree_method='hist',
+                          random_state=SEED, n_jobs=-1)
+cv5 = StratifiedKFold(n_splits=3, shuffle=True, random_state=SEED)
+grid_search = GridSearchCV(base_xgb, param_grid, scoring='f1_weighted',
+                           cv=cv5, n_jobs=-1, verbose=1, refit=True)
+grid_search.fit(X_sub, y_sub)
+print(f"\n✅ Best Parameters : {grid_search.best_params_}")
+print(f"   Best CV F1 Score: {grid_search.best_score_:.4f}")
+
+# ── Train best XGBoost on full data ──────────────────────────
+best_params = {**grid_search.best_params_,
+               'eval_metric':'mlogloss','tree_method':'hist',
+               'random_state':SEED,'n_jobs':-1}
+best_xgb = XGBClassifier(**best_params)
+best_xgb.fit(X_train, y_train, eval_set=[(X_val, y_val)], verbose=50)
+best_xgb_preds = evaluate_model('XGBoost (Tuned)', best_xgb,
+                                 X_train, y_train, X_val, y_val, X_test, y_test)
+
+# ── 5-Fold Cross-Validation ────────────────────────────────
+print("⏳ 5-Fold Cross-Validation...")
+cv_results = {}
+cv5_full = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
+for name, model, X_cv in [
+    ('Logistic Regression', lr_model,  X_train_sc),
+    ('Random Forest',       rf_model,  X_train),
+    ('XGBoost (Tuned)',     best_xgb,  X_train)
+]:
+    scores = cross_val_score(model, X_cv, y_train, cv=cv5_full,
+                             scoring='f1_weighted', n_jobs=-1)
+    cv_results[name] = scores
+    print(f"  {name:<28}: {scores.mean():.4f} ± {scores.std():.4f}")
+
+fig, ax = plt.subplots(figsize=(10, 5))
+fig.patch.set_facecolor('#0d1117')
+names  = list(cv_results.keys())
+means  = [v.mean() for v in cv_results.values()]
+stds   = [v.std()  for v in cv_results.values()]
+ax.bar(range(len(names)), means, yerr=stds, color=COLORS[:len(names)], width=0.5,
+       capsize=6, error_kw={'ecolor':'#f0f6fc','lw':2})
+ax.set_xticks(range(len(names)))
+ax.set_xticklabels(names, fontsize=10)
+ax.set_title('5-Fold CV F1 Score (Mean ± Std)', color='#e6edf3', fontsize=13)
+ax.set_ylabel('F1 Score (Weighted)'); ax.set_ylim(0.5, 1.05)
+for i,(m,s) in enumerate(zip(means,stds)):
+    ax.text(i, m+s+0.01, f'{m:.4f}', ha='center', color='#e6edf3', fontsize=10)
+plt.tight_layout()
+plt.savefig('cv_results.png', dpi=150, bbox_inches='tight', facecolor='#0d1117')
+plt.show()
+
+# ── 10.1 Save Models ─────────────────────────────────────────
+os.makedirs('trafficflow_models', exist_ok=True)
+joblib.dump(scaler,    'trafficflow_models/scaler.pkl')
+joblib.dump(rf_model,  'trafficflow_models/random_forest.pkl')
+joblib.dump(best_xgb,  'trafficflow_models/xgboost_tuned.pkl')
+joblib.dump(lr_model,  'trafficflow_models/logistic_regression.pkl')
+lstm_model.save('trafficflow_models/lstm_model.keras')
+with open('trafficflow_models/feature_list.json','w') as f:
+    json.dump(ALL_FEATURES, f)
+with open('trafficflow_models/label_map.json','w') as f:
+    json.dump({str(v):k for k,v in congestion_map.items()}, f)
+
+print("✅ Models saved:")
+for fname in sorted(os.listdir('trafficflow_models')):
+    size = os.path.getsize(f'trafficflow_models/{fname}')
+    print(f"   {fname:<40} {size/1024:.1f} KB")
+
+# ── 10.2 TrafficFlowPredictor Class ──────────────────────────
+class TrafficFlowPredictor:
+    """Production-ready inference pipeline for TrafficFlow AI."""
+    LABELS = {0:'Low', 1:'Medium', 2:'High', 3:'Severe'}
+    ICONS  = {'Low':'🟢','Medium':'🟡','High':'🟠','Severe':'🔴'}
+
+    def __init__(self, model_dir='trafficflow_models'):
+        self.scaler   = joblib.load(f'{model_dir}/scaler.pkl')
+        self.xgb      = joblib.load(f'{model_dir}/xgboost_tuned.pkl')
+        self.rf       = joblib.load(f'{model_dir}/random_forest.pkl')
+        with open(f'{model_dir}/feature_list.json') as f:
+            self.features = json.load(f)
+        print("✅ TrafficFlowPredictor loaded")
+
+    def _build_row(self, raw):
+        row = pd.Series(0.0, index=self.features)
+        for k, v in raw.items():
+            if k in row.index: row[k] = v
+        for col, period in [('hour',24),('day_of_week',7),('month',12),('week_of_year',52)]:
+            val = raw.get(col, 0)
+            row[f'{col}_sin'] = np.sin(2*np.pi*val/period)
+            row[f'{col}_cos'] = np.cos(2*np.pi*val/period)
+        for cat, val in [('road_type', raw.get('road_type','arterial')),
+                          ('intersection', raw.get('intersection','signalized')),
+                          ('district', raw.get('district','downtown')),
+                          ('weather', raw.get('weather','clear'))]:
+            key = f'{cat}_{val}'
+            if key in row.index: row[key] = 1.0
+        spd = raw.get('avg_speed', 40); lmt = raw.get('speed_limit', 60)
+        cnt = raw.get('vehicle_count', 200); lan = raw.get('num_lanes', 2)
+        row['speed_ratio']     = spd / max(lmt,1)
+        row['speed_drop']      = lmt - spd
+        row['volume_per_lane'] = cnt / max(lan,1)
+        row['occupancy_rate']  = min(cnt/(lan*500), 1.0)
+        row['flow_rate']       = cnt*spd/1000
+        row['density']         = cnt/max(spd*lan,1)
+        row['is_peak_hour']    = 1 if (7<=raw.get('hour',8)<=9 or 17<=raw.get('hour',8)<=19) else 0
+        return pd.DataFrame([row], columns=self.features)
+
+    def predict(self, raw, model='xgb'):
+        X_row = self._build_row(raw).fillna(0)
+        clf   = self.xgb if model=='xgb' else self.rf
+        idx   = int(clf.predict(X_row)[0])
+        proba = clf.predict_proba(X_row)[0]
+        return {
+            'congestion_level': self.LABELS[idx],
+            'icon': self.ICONS[self.LABELS[idx]],
+            'severity_index': idx,
+            'confidence': round(float(proba[idx])*100, 1),
+            'probabilities': {self.LABELS[i]: round(float(p)*100,1) for i,p in enumerate(proba)}
+        }
+
+predictor = TrafficFlowPredictor()
+
+# ── 10.3 Live Inference Examples ─────────────────────────────
+test_cases = [
+    ('🌅 Light Morning Traffic', {
+        'hour':6,'day_of_week':1,'month':5,'vehicle_count':120,'avg_speed':58,
+        'speed_limit':60,'num_lanes':3,'weather':'clear','road_type':'arterial',
+        'district':'residential','intersection':'signalized','accident_nearby':0,'roadwork_active':0}),
+    ('🏙️ Downtown Rush Hour', {
+        'hour':8,'day_of_week':2,'month':9,'vehicle_count':850,'avg_speed':18,
+        'speed_limit':50,'num_lanes':2,'weather':'clear','road_type':'arterial',
+        'district':'downtown','intersection':'signalized','accident_nearby':0,'roadwork_active':1}),
+    ('🌧️ Rainy Evening Peak', {
+        'hour':18,'day_of_week':3,'month':11,'vehicle_count':1200,'avg_speed':12,
+        'speed_limit':80,'num_lanes':3,'weather':'heavy_rain','road_type':'highway',
+        'district':'commercial','intersection':'interchange','accident_nearby':1,'roadwork_active':0}),
+    ('❄️ Snowstorm Gridlock', {
+        'hour':17,'day_of_week':4,'month':1,'vehicle_count':1500,'avg_speed':6,
+        'speed_limit':60,'num_lanes':2,'weather':'snow','road_type':'arterial',
+        'district':'downtown','intersection':'signalized','accident_nearby':1,'roadwork_active':0})
+]
+
+print("═" * 65)
+print("  TRAFFICFLOW AI — LIVE PREDICTIONS")
+print("═" * 65)
+for case_name, raw in test_cases:
+    result = predictor.predict(raw)
+    print(f"\n  {case_name}")
+    print(f"  Prediction  : {result['icon']} {result['congestion_level']}")
+    print(f"  Confidence  : {result['confidence']}%")
+    probs_str = '  '.join([f"{k}:{v}%" for k,v in result['probabilities'].items()])
+    print(f"  All Classes : {probs_str}")
+
+# ── 10.4 Final Summary Dashboard ─────────────────────────────
+fig = plt.figure(figsize=(18, 10))
+fig.patch.set_facecolor('#0d1117')
+fig.suptitle('🚦 TrafficFlow AI — Final Results Dashboard',
+             fontsize=16, color='#e6edf3', fontweight='bold', y=0.98)
+
+ax1 = fig.add_subplot(2, 4, (1,2))
+models_list = results_df['Model'].tolist()
+x_pos = np.arange(len(models_list))
+ax1.bar(x_pos-0.2, results_df['Train Acc'], 0.35, color='#58a6ff', label='Train', alpha=0.9)
+ax1.bar(x_pos+0.2, results_df['Test F1'],   0.35, color='#3fb950', label='Test F1', alpha=0.9)
+ax1.set_xticks(x_pos)
+ax1.set_xticklabels([m.replace(' ','\n') for m in models_list], fontsize=8)
+ax1.set_title('Train Acc & Test F1', color='#e6edf3', fontsize=11)
+ax1.legend(fontsize=8); ax1.set_ylim(0.5, 1.05)
+
+ax2 = fig.add_subplot(2, 4, 3)
+ax2.pie(counts_ord, labels=LABELS_ORDER, colors=BAR_COLORS, autopct='%1.0f%%', startangle=90,
+        wedgeprops={'linewidth':2,'edgecolor':'#0d1117'},
+        textprops={'color':'#e6edf3','fontsize':9})
+ax2.set_title('Dataset Balance', color='#e6edf3', fontsize=11)
+
+ax3 = fig.add_subplot(2, 4, 4)
+feat_cats = ['Temporal\nCyclical','Traffic\nMetrics','Weather\n& Env','Incidents\n& Events','Lag &\nRolling','Encoded\nCat']
+feat_cnts = [8, 10, 5, 5, 7, len(dummy_cols)]
+ax3.barh(feat_cats, feat_cnts, color=COLORS[:6])
+ax3.set_title('Features by Category', color='#e6edf3', fontsize=11)
+
+ax4 = fig.add_subplot(2, 4, (5,6))
+bottom_ = np.zeros(24)
+for lvl, col in zip(LABELS_ORDER, BAR_COLORS):
+    if lvl in pivot_pct:
+        ax4.bar(pivot_pct.index, pivot_pct[lvl], bottom=bottom_, color=col, label=lvl, width=0.85)
+        bottom_ += pivot_pct[lvl].values
+ax4.set_title('Congestion Profile by Hour', color='#e6edf3', fontsize=11)
+ax4.set_xticks(range(0,24,2)); ax4.legend(loc='upper left', fontsize=7)
+
+ax5 = fig.add_subplot(2, 4, 7)
+top10_s = shap_series.sort_values(ascending=True).tail(10)
+ax5.barh(top10_s.index, top10_s.values, color='#d2a8ff')
+ax5.set_title('Top SHAP Features\n(XGBoost)', color='#e6edf3', fontsize=11)
+ax5.tick_params(axis='y', labelsize=7)
+
+ax6 = fig.add_subplot(2, 4, 8)
+ax6.axis('off')
+best = results_df.iloc[0]
+stats_txt = (
+    f"PROJECT STATS\n{'─'*18}\n"
+    f"Records   : 50,000\n"
+    f"Features  : {len(ALL_FEATURES)}\n"
+    f"Models    : 4\n"
+    f"Classes   : 4\n{'─'*18}\n"
+    f"Best Model:\n  {best['Model']}\n"
+    f"Acc  : {best['Test Acc']:.4f}\n"
+    f"F1   : {best['Test F1']:.4f}\n{'─'*18}\n"
+    f"Status: DEPLOYED ✅"
+)
+ax6.text(0.05, 0.95, stats_txt, transform=ax6.transAxes, fontsize=10,
+         verticalalignment='top', color='#e6edf3', fontfamily='monospace',
+         bbox=dict(boxstyle='round,pad=0.8', facecolor='#161b22', edgecolor='#30363d'))
+
+plt.tight_layout()
+plt.savefig('final_dashboard.png', dpi=150, bbox_inches='tight', facecolor='#0d1117')
+plt.show()
+
+print("")
+print("═" * 60)
+print("  🚦 TRAFFICFLOW AI — PROJECT COMPLETE")
+print("═" * 60)
+print(f"  ✅ Dataset      : 50,000 synthetic traffic records")
+print(f"  ✅ Features     : {len(ALL_FEATURES)} engineered features")
+print(f"  ✅ Models trained:")
+for name, metrics in results_log.items():
+    print(f"       {name:<28} Acc={metrics['test_acc']:.4f}  F1={metrics['test_f1']:.4f}")
+print(f"  ✅ SHAP explainability computed")
+print(f"  ✅ Hyperparameter tuning completed")
+print(f"  ✅ Models saved to trafficflow_models/")
+print(f"  ✅ Inference pipeline deployed")
+best = results_df.iloc[0]
+print(f"\n  🏆 Best Model   : {best['Model']}")
+print(f"     Test Accuracy: {best['Test Acc']:.4f} ({best['Test Acc']*100:.2f}%)")
+print(f"     Test F1 Score: {best['Test F1']:.4f}")
+print("═" * 60)
