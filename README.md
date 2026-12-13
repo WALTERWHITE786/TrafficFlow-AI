@@ -181,12 +181,6 @@ jupyter notebook TrafficFlow_AI.ipynb
 
 ---
 
-## 👥 Team Members
-
-| Name | Roll Number | Contribution |
-|------|-------------|--------------|
-| **Wasim Sharafath M Y** | RA2311026050171 | Feature engineering, model development, Optuna tuning, SHAP analysis |
-| **Arun Prasath A K** | RA2311026050057 | Data understanding, EDA, visualisation, documentation |
 
 ---
 
